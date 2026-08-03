@@ -1,0 +1,553 @@
+openapi: 3.0.3
+
+info:
+  title: Partner API — Hóa đơn điện tử (giả lập)
+  version: 1.0.0
+  description: |
+    Contract **phía nhà cung cấp hóa đơn điện tử**, mô phỏng dịch vụ phát hành hóa đơn có mã
+    cơ quan thuế (CQT). Dùng để đặc tả kỳ vọng tích hợp và chạy mock service.
+
+    ## Vì sao tích hợp này là bất đồng bộ
+
+    Việc cấp mã CQT phụ thuộc hệ thống của cơ quan thuế — thường chậm, hay bảo trì, và ngoài
+    tầm kiểm soát của cả hai bên. Vì vậy:
+
+    - Hóa đơn được phát hành **sau** khi tiền đã thu (`payment.captured`), qua queue có retry và DLQ.
+    - Lỗi phát hành hóa đơn **không bao giờ** được phép chặn hoặc rollback luồng thanh toán.
+    - Ngân sách retry kéo dài tới **24 giờ** (**BR-09**), dài hơn hẳn các tích hợp khác.
+
+    ## Luồng
+
+    1. `POST /invoices` — gửi yêu cầu phát hành, nhận `202` với `requestId`.
+    2. Đối tác xử lý, gửi webhook `invoice.issued` (kèm `cqtCode`) hoặc `invoice.rejected`.
+    3. `GET /invoices/{requestId}` — dùng cho reconciliation khi webhook không tới.
+
+    > ⚠️ Contract và dữ liệu hoàn toàn **giả lập** cho môi trường lab. Không kết nối hệ thống
+    > hóa đơn điện tử thật hay hệ thống của cơ quan thuế.
+  contact:
+    name: EVCharge Hub — Nhóm Integration
+    email: integration@evcharge.example
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: https://einvoice.partner.example/einv/v1
+    description: Đối tác (giả lập)
+  - url: http://localhost:4012
+    description: Mock cục bộ (Prism)
+
+tags:
+  - name: Invoices
+    description: Phát hành, tra cứu và hủy hóa đơn điện tử.
+
+security:
+  - apiKeyAuth: []
+
+paths:
+  /invoices:
+    post:
+      operationId: issueInvoice
+      summary: Yêu cầu phát hành hóa đơn
+      description: |
+        Gửi yêu cầu phát hành hóa đơn điện tử. Đối tác trả `202` ngay và xử lý bất đồng bộ;
+        kết quả cuối (có mã CQT hoặc bị từ chối) về qua webhook.
+
+        Bắt buộc có `Idempotency-Key`. Đây là điểm then chốt: worker phát hành hóa đơn retry
+        trong tối đa 24 giờ, nếu không có idempotency sẽ tạo ra hóa đơn trùng — sai phạm về thuế.
+      tags: [Invoices]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueInvoiceRequest'
+            examples:
+              individual:
+                summary: Hóa đơn cho khách cá nhân (không mã số thuế)
+                value:
+                  requestId: bkg_01J8XJ9PQR
+                  templateCode: 1/001
+                  invoiceSeries: C26TAA
+                  seller:
+                    taxCode: '0101234567'
+                    name: Cong ty CP EVCharge Viet Nam
+                  buyer:
+                    name: Nguyen Van A
+                  items:
+                    - name: Dich vu sac xe dien
+                      unit: kWh
+                      quantity: 78.350
+                      unitPrice: 5500
+                      vatRate: 8
+                      totalAmount: 465399
+                  paymentMethod: CARD
+                  callbackUrl: https://api.evcharge.example/v1/webhooks/partners/einvoice
+              company:
+                summary: Hóa đơn cho doanh nghiệp (có mã số thuế)
+                value:
+                  requestId: bkg_01J8XJ9PQT
+                  templateCode: 1/001
+                  invoiceSeries: C26TAA
+                  seller:
+                    taxCode: '0101234567'
+                    name: Cong ty CP EVCharge Viet Nam
+                  buyer:
+                    taxCode: '0109876543'
+                    name: Cong ty TNHH Van tai Xanh
+                    address: 100 Tran Duy Hung, Cau Giay, Ha Noi
+                  items:
+                    - name: Dich vu sac xe dien
+                      unit: kWh
+                      quantity: 48.500
+                      unitPrice: 5500
+                      vatRate: 8
+                      totalAmount: 288090
+                  paymentMethod: CARD
+                  callbackUrl: https://api.evcharge.example/v1/webhooks/partners/einvoice
+      responses:
+        '202':
+          description: Đã tiếp nhận. Kết quả cuối sẽ về qua webhook.
+          headers:
+            Idempotent-Replay:
+              $ref: '#/components/headers/IdempotentReplay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvoiceStatusResult'
+              examples:
+                accepted:
+                  summary: Đang chờ cấp mã CQT
+                  value:
+                    requestId: bkg_01J8XJ9PQR
+                    status: PROCESSING
+                    invoiceSeries: C26TAA
+                    receivedAt: '2026-08-02T02:00:30Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: |
+            `requestId` đã được dùng để phát hành hóa đơn khác, hoặc `Idempotency-Key` bị tái
+            sử dụng với nội dung khác.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EinvoiceError'
+        '422':
+          description: |
+            Dữ liệu vi phạm quy định hóa đơn — sai mã số thuế, sai thuế suất, tổng tiền
+            không khớp với đơn giá nhân số lượng.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EinvoiceError'
+              examples:
+                badTaxCode:
+                  summary: Mã số thuế người mua không hợp lệ
+                  value:
+                    errorCode: INVALID_BUYER_TAX_CODE
+                    errorMessage: Buyer tax code failed checksum validation.
+                    partnerRef: einv-req-55120
+                    retryable: false
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EinvoiceInternalError'
+        '503':
+          $ref: '#/components/responses/EinvoiceUnavailable'
+
+  /invoices/{requestId}:
+    parameters:
+      - $ref: '#/components/parameters/RequestIdPath'
+    get:
+      operationId: getInvoiceStatus
+      summary: Tra cứu trạng thái hóa đơn
+      description: |
+        Tra trạng thái theo `requestId` mà EVCharge Hub đã gửi lên (chính là `bookingId`).
+
+        Đây là **kênh dự phòng cho webhook**: job reconciliation quét các hóa đơn ở trạng thái
+        `PENDING` quá 30 phút và chủ động hỏi lại đối tác. Không bao giờ chỉ dựa vào webhook.
+      tags: [Invoices]
+      responses:
+        '200':
+          description: Trạng thái hiện tại của hóa đơn.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvoiceStatusResult'
+              examples:
+                issued:
+                  summary: Đã được cấp mã CQT
+                  value:
+                    requestId: bkg_01J8XJ9PQR
+                    status: ISSUED
+                    invoiceSeries: C26TAA
+                    invoiceNumber: '00001284'
+                    cqtCode: M1-26-ABCDE1234567890
+                    pdfUrl: https://einvoice.partner.example/pdf/M1-26-ABCDE1234567890
+                    issuedAt: '2026-08-02T02:05:12Z'
+                    receivedAt: '2026-08-02T02:00:30Z'
+                rejected:
+                  summary: Cơ quan thuế từ chối
+                  value:
+                    requestId: bkg_01J8XJ9PQS
+                    status: REJECTED
+                    invoiceSeries: C26TAA
+                    rejectionReason: Sai thong tin nguoi mua
+                    receivedAt: '2026-08-02T02:00:30Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EinvoiceInternalError'
+
+  /invoices/{requestId}/cancellation:
+    parameters:
+      - $ref: '#/components/parameters/RequestIdPath'
+    post:
+      operationId: cancelInvoice
+      summary: Hủy hóa đơn đã phát hành
+      description: |
+        Hủy hóa đơn theo quy định (ví dụ khi hoàn tiền toàn bộ do trụ sạc hỏng giữa phiên).
+        Hóa đơn đã hủy vẫn được lưu trữ, không xóa khỏi hệ thống.
+      tags: [Invoices]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelInvoiceRequest'
+            examples:
+              default:
+                summary: Hủy do hoàn tiền
+                value:
+                  reason: Hoan tien toan bo do tru sac gap su co
+                  cancelledBy: system
+      responses:
+        '200':
+          description: Đã hủy hóa đơn.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvoiceStatusResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Hóa đơn chưa được phát hành hoặc đã hủy trước đó.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EinvoiceError'
+        '422':
+          description: Quá thời hạn cho phép hủy theo quy định.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EinvoiceError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EinvoiceInternalError'
+
+components:
+
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        API key do đối tác cấp, kết hợp **mTLS** ở tầng vận chuyển. Key lưu trong Vault và
+        nạp qua biến môi trường — không bao giờ commit vào repo.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        UUID v4 giữ nguyên qua các lần retry. Đặc biệt quan trọng ở đây vì ngân sách retry
+        kéo dài 24 giờ — thiếu nó sẽ sinh hóa đơn trùng.
+      schema:
+        type: string
+        format: uuid
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Mã tương quan để đối chiếu log hai bên.
+      schema:
+        type: string
+        format: uuid
+    RequestIdPath:
+      name: requestId
+      in: path
+      required: true
+      description: Mã tham chiếu EVCharge Hub gửi khi phát hành — chính là `bookingId`.
+      schema:
+        type: string
+        maxLength: 64
+      example: bkg_01J8XJ9PQR
+
+  headers:
+    IdempotentReplay:
+      description: Có giá trị `true` khi phản hồi được phát lại từ một `Idempotency-Key` đã dùng.
+      schema:
+        type: boolean
+    RetryAfter:
+      description: Số giây nên chờ trước khi thử lại.
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request sai định dạng.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+    Unauthorized:
+      description: API key sai hoặc chứng chỉ mTLS không hợp lệ.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+    NotFound:
+      description: Không tìm thấy hóa đơn theo `requestId`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+    TooManyRequests:
+      description: Vượt hạn mức phía đối tác.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+    EinvoiceInternalError:
+      description: Lỗi nội bộ phía đối tác. Được coi là **retry được**.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+    EinvoiceUnavailable:
+      description: |
+        Hệ thống đối tác hoặc hệ thống cơ quan thuế đang bảo trì. Đây là tình huống **thường
+        gặp** với tích hợp hóa đơn — circuit breaker mở với ngưỡng cao hơn (70% lỗi/30 request)
+        và thời gian half-open dài hơn (5 phút).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EinvoiceError'
+
+  schemas:
+    Party:
+      type: object
+      description: |
+        Bên bán hoặc bên mua. Với khách cá nhân, `taxCode` được **bỏ hẳn** khỏi payload —
+        gửi chuỗi rỗng sẽ bị đối tác từ chối `422`.
+      required: [name]
+      properties:
+        taxCode:
+          type: string
+          description: Mã số thuế, 10 hoặc 13 chữ số. Bỏ trường này với khách cá nhân.
+          pattern: '^[0-9]{10}(-[0-9]{3})?$'
+          example: '0101234567'
+        name:
+          type: string
+          maxLength: 400
+          description: Tên đầy đủ. Chỉ dùng ký tự ASCII không dấu để tránh lỗi mã hóa phía CQT.
+          example: Cong ty CP EVCharge Viet Nam
+        address:
+          type: string
+          maxLength: 500
+          example: 100 Tran Duy Hung, Cau Giay, Ha Noi
+        email:
+          type: string
+          format: email
+          description: Nơi đối tác gửi hóa đơn điện tử cho người mua.
+          example: ketoan@vantaixanh.example
+      additionalProperties: false
+
+    InvoiceItem:
+      type: object
+      description: Một dòng hàng hóa/dịch vụ trên hóa đơn.
+      required: [name, unit, quantity, unitPrice, vatRate, totalAmount]
+      properties:
+        name:
+          type: string
+          maxLength: 500
+          example: Dich vu sac xe dien
+        unit:
+          type: string
+          maxLength: 50
+          example: kWh
+        quantity:
+          type: number
+          format: double
+          minimum: 0
+          description: Sản lượng, làm tròn 3 chữ số thập phân theo số liệu công tơ.
+          example: 78.350
+        unitPrice:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Đơn giá (VND, số nguyên đồng), chưa gồm VAT.
+          example: 5500
+        vatRate:
+          type: number
+          format: double
+          description: Thuế suất VAT (%).
+          enum: [0, 5, 8, 10]
+          example: 8
+        totalAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Thành tiền đã gồm VAT (VND). Đối tác **có kiểm tra chéo** với
+            `quantity × unitPrice × (1 + vatRate/100)`; lệch quá 1 đồng sẽ bị từ chối `422`.
+          example: 465399
+      additionalProperties: false
+
+    IssueInvoiceRequest:
+      type: object
+      description: Yêu cầu phát hành hóa đơn điện tử.
+      required: [requestId, templateCode, invoiceSeries, seller, buyer, items]
+      properties:
+        requestId:
+          type: string
+          maxLength: 64
+          description: Mã tham chiếu phía EVCharge Hub — dùng `bookingId`, quan hệ 1-1.
+          example: bkg_01J8XJ9PQR
+        templateCode:
+          type: string
+          description: Mẫu số hóa đơn theo đăng ký với cơ quan thuế. Lấy từ cấu hình.
+          example: 1/001
+        invoiceSeries:
+          type: string
+          description: Ký hiệu hóa đơn. Lấy từ cấu hình, đổi theo năm.
+          example: C26TAA
+        seller:
+          $ref: '#/components/schemas/Party'
+        buyer:
+          $ref: '#/components/schemas/Party'
+        items:
+          type: array
+          minItems: 1
+          description: Các dòng hàng hóa/dịch vụ.
+          items:
+            $ref: '#/components/schemas/InvoiceItem'
+        paymentMethod:
+          type: string
+          enum: [CASH, TRANSFER, CARD, EWALLET]
+          example: CARD
+        callbackUrl:
+          type: string
+          format: uri
+          description: URL nhận webhook kết quả phát hành.
+          example: https://api.evcharge.example/v1/webhooks/partners/einvoice
+      additionalProperties: false
+
+    InvoiceStatusResult:
+      type: object
+      description: Trạng thái hóa đơn phía đối tác.
+      required: [requestId, status]
+      properties:
+        requestId:
+          type: string
+          maxLength: 64
+          example: bkg_01J8XJ9PQR
+        status:
+          type: string
+          enum: [PROCESSING, ISSUED, REJECTED, CANCELLED]
+          example: ISSUED
+        invoiceSeries:
+          type: string
+          example: C26TAA
+        invoiceNumber:
+          type: string
+          description: Số hóa đơn, chỉ có khi đã phát hành thành công.
+          example: '00001284'
+        cqtCode:
+          type: string
+          description: Mã cơ quan thuế cấp. Đây là bằng chứng hóa đơn hợp lệ.
+          example: M1-26-ABCDE1234567890
+        pdfUrl:
+          type: string
+          format: uri
+          description: Liên kết tải bản PDF.
+          example: https://einvoice.partner.example/pdf/M1-26-ABCDE1234567890
+        rejectionReason:
+          type: string
+          description: Lý do bị từ chối, chỉ có khi `status` là `REJECTED`.
+          example: Sai thong tin nguoi mua
+        issuedAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:05:12Z'
+        receivedAt:
+          type: string
+          format: date-time
+          description: Thời điểm đối tác tiếp nhận yêu cầu.
+          example: '2026-08-02T02:00:30Z'
+      additionalProperties: false
+
+    CancelInvoiceRequest:
+      type: object
+      description: Yêu cầu hủy hóa đơn đã phát hành.
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          description: Lý do hủy, được lưu vào hồ sơ hóa đơn theo quy định.
+          example: Hoan tien toan bo do tru sac gap su co
+        cancelledBy:
+          type: string
+          maxLength: 100
+          example: system
+      additionalProperties: false
+
+    EinvoiceError:
+      type: object
+      description: |
+        Mô hình lỗi của đối tác hóa đơn. `invoice-adapter` ánh xạ sang mã `EVC-INV-*` nội bộ.
+      required: [errorCode, errorMessage]
+      properties:
+        errorCode:
+          type: string
+          example: INVALID_BUYER_TAX_CODE
+        errorMessage:
+          type: string
+          example: Buyer tax code failed checksum validation.
+        partnerRef:
+          type: string
+          description: Mã tra cứu phía đối tác khi mở ticket hỗ trợ.
+          example: einv-req-55120
+        retryable:
+          type: boolean
+          description: |
+            Đối tác gợi ý lỗi này có nên retry không. Lỗi dữ liệu (`false`) đi thẳng vào DLQ
+            để người xử lý; lỗi hệ thống (`true`) tiếp tục retry theo lịch giãn.
+          example: false
+      additionalProperties: false

@@ -1,0 +1,705 @@
+openapi: 3.0.3
+
+info:
+  title: Partner API — Đơn vị bảo trì (giả lập)
+  version: 1.0.0
+  description: |
+    Contract **phía nhà thầu bảo trì bên ngoài**, mô phỏng hệ thống field service nhận và xử lý
+    lệnh sửa chữa trụ sạc. Dùng để đặc tả kỳ vọng tích hợp và chạy mock service.
+
+    ## Mô hình tích hợp lai
+
+    Đây là tích hợp **hai chiều** rõ rệt nhất trong hệ thống:
+
+    | Chiều | Kiểu | Vì sao |
+    |---|---|---|
+    | EVCharge Hub → đối tác (gửi work order) | **Sync** REST | Đã quyết định gửi thì cần biết ngay đối tác có nhận không, để còn cảnh báo vận hành nếu thất bại. |
+    | Đối tác → EVCharge Hub (cập nhật tiến độ) | **Async** webhook | Kỹ thuật viên cập nhật rải rác trong nhiều giờ. Polling sẽ rất lãng phí. |
+
+    ## Sự kiện đến sai thứ tự
+
+    Webhook tiến độ **không đảm bảo đúng thứ tự** — `IN_PROGRESS` có thể tới sau `COMPLETED`
+    nếu mạng của kỹ thuật viên chập chờn. Consumer phía EVCharge Hub so sánh `occurredAt`
+    và chỉ áp dụng bản cập nhật mới hơn bản đã ghi nhận (last-write-wins theo thời điểm sự kiện),
+    kết hợp chống trùng theo `eventId`.
+
+    > ⚠️ Contract và dữ liệu hoàn toàn **giả lập** cho môi trường lab.
+  contact:
+    name: EVCharge Hub — Nhóm Integration
+    email: integration@evcharge.example
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: https://vendor.partner.example/vendor/v1
+    description: Đối tác (giả lập)
+  - url: http://localhost:4013
+    description: Mock cục bộ (Prism)
+
+tags:
+  - name: WorkOrders
+    description: Gửi, tra cứu và hủy lệnh bảo trì.
+
+security:
+  - oauth2ClientCredentials: []
+
+paths:
+  /work-orders:
+    post:
+      operationId: dispatchWorkOrder
+      summary: Gửi lệnh bảo trì tới đối tác
+      description: |
+        Gửi một work order sang hệ thống của nhà thầu. Đối tác trả về `vendorTicketId` và
+        cam kết SLA (`sla.dueAt`) tính theo `priority`.
+
+        Bắt buộc có `Idempotency-Key`: worker gửi work order retry tối đa 3 lần, nếu không có
+        idempotency sẽ điều 3 kỹ thuật viên tới cùng một trụ sạc.
+
+        Tiến độ xử lý sau đó về qua webhook tới `callbackUrl`.
+      tags: [WorkOrders]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DispatchWorkOrderRequest'
+            examples:
+              critical:
+                summary: Trụ báo quá dòng, ưu tiên P1
+                value:
+                  externalRef: wko_01J8XN8V2Z
+                  faultCategory: ELECTRICAL
+                  priority: P1
+                  title: Tru sac bao qua dong, tu ngat
+                  description: Connector CCS2 so 1 bao OverCurrentFailure luc 02:00, da tu ngat va chuyen OUT_OF_SERVICE.
+                  site:
+                    siteCode: STN-HN-CG-0015
+                    name: EVCharge Cau Giay
+                    address: 15 Duy Tan, Cau Giay, Ha Noi
+                    lat: 21.030653
+                    lng: 105.782960
+                  asset:
+                    assetCode: CNN-HN-CG-0015-01
+                    model: DC-120kW-CCS2
+                    serialNumber: EVC120-2025-00871
+                  contact:
+                    name: Tran Van B
+                    phone: '+84901234567'
+                  callbackUrl: https://api.evcharge.example/v1/webhooks/partners/maintenance
+      responses:
+        '201':
+          description: Đối tác đã nhận lệnh và cấp mã ticket.
+          headers:
+            Idempotent-Replay:
+              $ref: '#/components/headers/IdempotentReplay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorWorkOrder'
+              examples:
+                accepted:
+                  summary: Nhận lệnh, SLA 4 giờ
+                  value:
+                    vendorTicketId: VND-2026-08-0042
+                    externalRef: wko_01J8XN8V2Z
+                    status: RECEIVED
+                    priority: P1
+                    sla:
+                      responseMinutes: 30
+                      dueAt: '2026-08-02T06:00:00Z'
+                    createdAt: '2026-08-02T02:00:04Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: |
+            `externalRef` đã tồn tại — đối tác trả về ticket cũ thay vì tạo mới. EVCharge Hub
+            coi đây là thành công và dùng `vendorTicketId` trong phản hồi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorError'
+        '422':
+          description: |
+            Vi phạm quy tắc nghiệp vụ của đối tác — ví dụ `siteCode` không nằm trong hợp đồng
+            dịch vụ đang hiệu lực.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorError'
+              examples:
+                outOfContract:
+                  summary: Địa điểm ngoài phạm vi hợp đồng
+                  value:
+                    error: SITE_NOT_IN_CONTRACT
+                    detail: Site STN-HN-CG-0015 is not covered by the active service agreement.
+                    ticketRef: null
+                    canRetry: false
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/VendorInternalError'
+        '503':
+          $ref: '#/components/responses/VendorUnavailable'
+
+    get:
+      operationId: listVendorWorkOrders
+      summary: Danh sách work order phía đối tác
+      description: |
+        Dùng cho **reconciliation job**: đối chiếu định kỳ trạng thái hai bên để phát hiện
+        webhook bị mất. Chạy mỗi 15 phút với các ticket đang mở.
+      tags: [WorkOrders]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: status
+          in: query
+          description: Lọc theo trạng thái phía đối tác.
+          required: false
+          schema:
+            $ref: '#/components/schemas/VendorStatus'
+        - name: updatedSince
+          in: query
+          description: Chỉ lấy ticket có thay đổi từ thời điểm này (UTC).
+          required: false
+          schema:
+            type: string
+            format: date-time
+          example: '2026-08-02T00:00:00Z'
+        - name: offset
+          in: query
+          description: Vị trí bắt đầu, tính từ 0.
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          description: Số bản ghi tối đa.
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Danh sách work order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorWorkOrderList'
+              examples:
+                openTickets:
+                  summary: Một ticket đang xử lý
+                  value:
+                    items:
+                      - vendorTicketId: VND-2026-08-0042
+                        externalRef: wko_01J8XN8V2Z
+                        status: IN_PROGRESS
+                        priority: P1
+                        sla:
+                          responseMinutes: 30
+                          dueAt: '2026-08-02T06:00:00Z'
+                        technician:
+                          name: Nguyen Van A
+                          phone: '+84907654321'
+                        createdAt: '2026-08-02T02:00:04Z'
+                        updatedAt: '2026-08-02T03:12:00Z'
+                    offset: 0
+                    limit: 50
+                    total: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/VendorInternalError'
+
+  /work-orders/{vendorTicketId}:
+    parameters:
+      - $ref: '#/components/parameters/VendorTicketId'
+    get:
+      operationId: getVendorWorkOrder
+      summary: Chi tiết work order
+      description: Tra cứu chi tiết một ticket, gồm kỹ thuật viên phụ trách và kết quả xử lý.
+      tags: [WorkOrders]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Chi tiết work order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorWorkOrder'
+              examples:
+                completed:
+                  summary: Đã hoàn tất sửa chữa
+                  value:
+                    vendorTicketId: VND-2026-08-0042
+                    externalRef: wko_01J8XN8V2Z
+                    status: COMPLETED
+                    priority: P1
+                    sla:
+                      responseMinutes: 30
+                      dueAt: '2026-08-02T06:00:00Z'
+                    technician:
+                      name: Nguyen Van A
+                      phone: '+84907654321'
+                    resolution:
+                      rootCause: Contactor DC bi dinh tiep diem
+                      actionTaken: Thay the contactor DC 200A, kiem tra lai dong ro
+                      partsReplaced:
+                        - DC contactor 200A
+                      completedAt: '2026-08-02T04:48:00Z'
+                    createdAt: '2026-08-02T02:00:04Z'
+                    updatedAt: '2026-08-02T04:48:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/VendorInternalError'
+
+  /work-orders/{vendorTicketId}/cancellation:
+    parameters:
+      - $ref: '#/components/parameters/VendorTicketId'
+    post:
+      operationId: cancelVendorWorkOrder
+      summary: Hủy work order
+      description: |
+        Hủy lệnh khi sự cố tự khắc phục (ví dụ trụ tự phục hồi sau khi reset) hoặc khi lệnh
+        được gửi nhầm.
+
+        **Idempotent**: hủy một ticket đã hủy vẫn trả `200` với trạng thái hiện tại.
+      tags: [WorkOrders]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelWorkOrderRequest'
+            examples:
+              selfRecovered:
+                summary: Trụ tự phục hồi
+                value:
+                  reason: FAULT_SELF_RESOLVED
+                  note: Tru tu phuc hoi sau khi reset tu xa, khong can ky thuat vien.
+      responses:
+        '200':
+          description: Đã hủy (hoặc đã ở trạng thái hủy từ trước).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorWorkOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Không hủy được vì kỹ thuật viên đã tới hiện trường. Đối tác sẽ tính phí điều động;
+            EVCharge Hub ghi nhận để đối soát chi phí bảo trì.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VendorError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/VendorInternalError'
+
+components:
+
+  securitySchemes:
+    oauth2ClientCredentials:
+      type: oauth2
+      description: OAuth2 client credentials do đối tác cấp theo hợp đồng dịch vụ.
+      flows:
+        clientCredentials:
+          tokenUrl: https://vendor.partner.example/oauth2/token
+          scopes:
+            workorders.write: Gửi và hủy lệnh bảo trì
+            workorders.read: Tra cứu lệnh bảo trì
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID v4, giữ nguyên qua các lần retry. Chống điều nhiều kỹ thuật viên tới cùng một sự cố.
+      schema:
+        type: string
+        format: uuid
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Mã tương quan để đối chiếu log hai bên.
+      schema:
+        type: string
+        format: uuid
+    VendorTicketId:
+      name: vendorTicketId
+      in: path
+      required: true
+      description: Mã ticket do đối tác cấp.
+      schema:
+        type: string
+        pattern: '^VND-[0-9]{4}-[0-9]{2}-[0-9]{4}$'
+      example: VND-2026-08-0042
+
+  headers:
+    IdempotentReplay:
+      description: Có giá trị `true` khi phản hồi được phát lại từ một `Idempotency-Key` đã dùng.
+      schema:
+        type: boolean
+    RetryAfter:
+      description: Số giây nên chờ trước khi thử lại.
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request sai định dạng.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+    Unauthorized:
+      description: Token thiếu, hết hạn hoặc sai scope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+    NotFound:
+      description: Không tìm thấy ticket.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+    TooManyRequests:
+      description: Vượt hạn mức phía đối tác.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+    VendorInternalError:
+      description: Lỗi nội bộ phía đối tác. Được coi là **retry được**.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+    VendorUnavailable:
+      description: Hệ thống đối tác đang bảo trì. Kích hoạt circuit breaker phía EVCharge Hub.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VendorError'
+
+  schemas:
+    Priority:
+      type: string
+      description: |
+        Mức ưu tiên theo thang của đối tác. `maintenance-adapter` ánh xạ từ `severity` nội bộ:
+        `CRITICAL→P1`, `HIGH→P2`, `MEDIUM→P3`, `LOW→P4`.
+      enum: [P1, P2, P3, P4]
+      example: P1
+
+    FaultCategory:
+      type: string
+      description: |
+        Phân loại sự cố theo thang của đối tác. Ánh xạ từ mã lỗi OCPP:
+        `OverCurrentFailure→ELECTRICAL`, `GroundFailure→SAFETY`,
+        `ConnectorLockFailure→MECHANICAL`, còn lại `→GENERAL`.
+      enum: [ELECTRICAL, MECHANICAL, SAFETY, NETWORK, GENERAL]
+      example: ELECTRICAL
+
+    VendorStatus:
+      type: string
+      description: |
+        Trạng thái phía đối tác. Lưu ý `RECEIVED` không có tương ứng 1-1 ở mô hình nội bộ —
+        adapter ánh xạ nó thành `DISPATCHED`.
+      enum: [RECEIVED, ACCEPTED, EN_ROUTE, IN_PROGRESS, ON_HOLD, ESCALATED, COMPLETED, CANCELLED]
+      example: IN_PROGRESS
+
+    Site:
+      type: object
+      description: |
+        Địa điểm cần bảo trì. Lưu ý đối tác dùng `lat`/`lng` **phẳng**, trong khi mô hình nội bộ
+        dùng object `geo` lồng nhau — adapter làm phẳng khi gửi đi.
+      required: [siteCode, name, address, lat, lng]
+      properties:
+        siteCode:
+          type: string
+          description: Mã địa điểm theo danh mục trong hợp đồng dịch vụ.
+          maxLength: 64
+          example: STN-HN-CG-0015
+        name:
+          type: string
+          maxLength: 200
+          example: EVCharge Cau Giay
+        address:
+          type: string
+          maxLength: 500
+          example: 15 Duy Tan, Cau Giay, Ha Noi
+        lat:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          example: 21.030653
+        lng:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          example: 105.782960
+      additionalProperties: false
+
+    Asset:
+      type: object
+      description: Thiết bị cụ thể cần sửa chữa.
+      required: [assetCode]
+      properties:
+        assetCode:
+          type: string
+          maxLength: 64
+          description: Mã thiết bị theo danh mục đối tác.
+          example: CNN-HN-CG-0015-01
+        model:
+          type: string
+          maxLength: 100
+          example: DC-120kW-CCS2
+        serialNumber:
+          type: string
+          maxLength: 100
+          example: EVC120-2025-00871
+      additionalProperties: false
+
+    ContactPerson:
+      type: object
+      description: Người liên hệ tại chỗ để kỹ thuật viên phối hợp.
+      required: [name, phone]
+      properties:
+        name:
+          type: string
+          maxLength: 200
+          example: Tran Van B
+        phone:
+          type: string
+          pattern: '^\+84[0-9]{9}$'
+          description: Số điện thoại định dạng E.164 Việt Nam.
+          example: '+84901234567'
+      additionalProperties: false
+
+    Sla:
+      type: object
+      description: Cam kết dịch vụ do đối tác đưa ra, tính theo `priority`.
+      required: [responseMinutes, dueAt]
+      properties:
+        responseMinutes:
+          type: integer
+          minimum: 0
+          description: Thời gian cam kết phản hồi lần đầu (phút).
+          example: 30
+        dueAt:
+          type: string
+          format: date-time
+          description: Hạn hoàn tất theo SLA. EVCharge Hub cảnh báo khi quá hạn này.
+          example: '2026-08-02T06:00:00Z'
+      additionalProperties: false
+
+    Technician:
+      type: object
+      description: Kỹ thuật viên được phân công.
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 200
+          example: Nguyen Van A
+        phone:
+          type: string
+          example: '+84907654321'
+      additionalProperties: false
+
+    Resolution:
+      type: object
+      description: Kết quả xử lý, chỉ có khi ticket đã hoàn tất.
+      required: [rootCause, completedAt]
+      properties:
+        rootCause:
+          type: string
+          maxLength: 1000
+          description: Nguyên nhân gốc. Được lưu lại phục vụ phân tích độ tin cậy thiết bị.
+          example: Contactor DC bi dinh tiep diem
+        actionTaken:
+          type: string
+          maxLength: 1000
+          example: Thay the contactor DC 200A, kiem tra lai dong ro
+        partsReplaced:
+          type: array
+          description: Danh sách linh kiện đã thay.
+          items:
+            type: string
+            maxLength: 200
+          example:
+            - DC contactor 200A
+        completedAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T04:48:00Z'
+      additionalProperties: false
+
+    DispatchWorkOrderRequest:
+      type: object
+      description: Yêu cầu gửi lệnh bảo trì.
+      required: [externalRef, faultCategory, priority, title, description, site, asset]
+      properties:
+        externalRef:
+          type: string
+          maxLength: 64
+          description: |
+            Mã tham chiếu phía EVCharge Hub — dùng `workOrderId`. Đối tác dùng nó để chống
+            tạo trùng ticket và để EVCharge Hub tra ngược khi đối soát.
+          example: wko_01J8XN8V2Z
+        faultCategory:
+          $ref: '#/components/schemas/FaultCategory'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        title:
+          type: string
+          maxLength: 200
+          example: Tru sac bao qua dong, tu ngat
+        description:
+          type: string
+          maxLength: 2000
+          example: Connector CCS2 so 1 bao OverCurrentFailure luc 02:00, da tu ngat va chuyen OUT_OF_SERVICE.
+        site:
+          $ref: '#/components/schemas/Site'
+        asset:
+          $ref: '#/components/schemas/Asset'
+        contact:
+          $ref: '#/components/schemas/ContactPerson'
+        callbackUrl:
+          type: string
+          format: uri
+          description: URL nhận webhook cập nhật tiến độ.
+          example: https://api.evcharge.example/v1/webhooks/partners/maintenance
+      additionalProperties: false
+
+    VendorWorkOrder:
+      type: object
+      description: Một ticket bảo trì phía đối tác.
+      required: [vendorTicketId, externalRef, status, priority, createdAt]
+      properties:
+        vendorTicketId:
+          type: string
+          pattern: '^VND-[0-9]{4}-[0-9]{2}-[0-9]{4}$'
+          example: VND-2026-08-0042
+        externalRef:
+          type: string
+          maxLength: 64
+          example: wko_01J8XN8V2Z
+        status:
+          $ref: '#/components/schemas/VendorStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        sla:
+          $ref: '#/components/schemas/Sla'
+        technician:
+          $ref: '#/components/schemas/Technician'
+        resolution:
+          $ref: '#/components/schemas/Resolution'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:04Z'
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T04:48:00Z'
+      additionalProperties: false
+
+    VendorWorkOrderList:
+      type: object
+      description: |
+        Danh sách work order. Đối tác dùng **offset pagination** (`offset`/`limit`) — khác cursor
+        pagination của EVCharge Hub. Adapter che khác biệt này.
+      required: [items, offset, limit, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/VendorWorkOrder'
+        offset:
+          type: integer
+          example: 0
+        limit:
+          type: integer
+          example: 50
+        total:
+          type: integer
+          example: 1
+      additionalProperties: false
+
+    CancelWorkOrderRequest:
+      type: object
+      description: Yêu cầu hủy lệnh bảo trì.
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [FAULT_SELF_RESOLVED, DUPLICATE_TICKET, DISPATCHED_IN_ERROR, HANDLED_INTERNALLY]
+          example: FAULT_SELF_RESOLVED
+        note:
+          type: string
+          maxLength: 500
+          example: Tru tu phuc hoi sau khi reset tu xa, khong can ky thuat vien.
+      additionalProperties: false
+
+    VendorError:
+      type: object
+      description: |
+        Mô hình lỗi của đối tác bảo trì — dùng `error`/`detail` thay vì `code`/`message`.
+        Đây là ví dụ điển hình cho việc mỗi đối tác một kiểu lỗi khác nhau, và là lý do
+        `maintenance-adapter` phải ánh xạ sang mã `EVC-WKO-*` nội bộ.
+      required: [error, detail]
+      properties:
+        error:
+          type: string
+          example: SITE_NOT_IN_CONTRACT
+        detail:
+          type: string
+          example: Site STN-HN-CG-0015 is not covered by the active service agreement.
+        ticketRef:
+          type: string
+          nullable: true
+          description: Mã ticket liên quan nếu có.
+          example: null
+        canRetry:
+          type: boolean
+          description: Đối tác gợi ý lỗi này có nên retry không.
+          example: false
+      additionalProperties: false

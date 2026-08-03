@@ -1,0 +1,861 @@
+openapi: 3.0.3
+
+info:
+  title: Partner API — PSP / Ngân hàng (giả lập)
+  version: 1.0.0
+  description: |
+    Contract **phía đối tác thanh toán**, do EVCharge Hub tự soạn để đặc tả kỳ vọng tích hợp
+    và để chạy mock service.
+
+    Đây là contract **outbound** — EVCharge Hub đóng vai *client*, đối tác đóng vai *server*.
+    File này là đầu vào cho `mock-psp` (chạy bằng Prism hoặc Express).
+
+    ## Mô hình nghiệp vụ
+
+    Thanh toán theo mô hình **hold rồi thu** (authorize / capture), phù hợp với trạm sạc vì
+    số tiền cuối chỉ biết được sau khi sạc xong:
+
+    1. `POST /authorizations` — giữ tiền theo số tiền ước tính khi đặt lịch.
+    2. `POST /authorizations/{authId}/capture` — thu đúng số kWh thực tế sau phiên sạc.
+    3. `POST /authorizations/{authId}/void` — nhả tiền khi hủy booking (bước bồi hoàn saga).
+    4. `POST /captures/{captureId}/refunds` — hoàn tiền sau khi đã thu.
+
+    ## Idempotency
+
+    Mọi thao tác `POST` sinh tiền đều yêu cầu header `Idempotency-Key`. Gọi lại cùng key sẽ trả
+    về đúng tài nguyên cũ kèm `Idempotent-Replay: true`, **không** tạo giao dịch mới. Đây là
+    điều kiện tiên quyết để EVCharge Hub được phép retry an toàn.
+
+    ## Webhook
+
+    Kết quả bất đồng bộ (ví dụ sau xác thực 3-DS) được đối tác gửi ngược về
+    `POST {callbackUrl}` của EVCharge Hub, ký bằng HMAC-SHA256.
+
+    > ⚠️ Dữ liệu và credential trong file này hoàn toàn **giả lập**, phục vụ môi trường lab.
+  contact:
+    name: EVCharge Hub — Nhóm Integration
+    email: integration@evcharge.example
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: https://psp.partner.example/psp/v1
+    description: Đối tác (giả lập)
+  - url: http://localhost:4010
+    description: Mock cục bộ (Prism)
+
+tags:
+  - name: Authorizations
+    description: Giữ tiền (pre-authorization) và các thao tác trên khoản giữ.
+  - name: Captures
+    description: Thu tiền thực tế và hoàn tiền.
+  - name: Reconciliation
+    description: Đối soát giao dịch theo ngày.
+
+security:
+  - oauth2ClientCredentials: []
+
+paths:
+  /authorizations:
+    post:
+      operationId: createAuthorization
+      summary: Giữ tiền (pre-authorization)
+      description: |
+        Giữ một khoản tiền trên phương tiện thanh toán của khách. Khoản giữ tự hết hạn sau
+        `expiresAt` nếu không được capture.
+
+        Trạng thái trả về có thể là `AUTHORIZED` (xong ngay) hoặc `PENDING` (cần xác thực
+        thêm, ví dụ 3-DS) — trường hợp `PENDING` sẽ có webhook `payment.authorized` gửi sau.
+      tags: [Authorizations]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAuthorizationRequest'
+            examples:
+              default:
+                summary: Giữ 627.264 đ cho một booking
+                value:
+                  merchantRefId: bkg_01J8XJ9PQR
+                  amount:
+                    value: 627264
+                    currency: VND
+                    exponent: 0
+                  instrument:
+                    token: tok_visa_4242_demo
+                  description: Dat lich sac EVCharge Cau Giay
+                  callbackUrl: https://api.evcharge.example/v1/webhooks/partners/psp
+      responses:
+        '201':
+          description: Đã tạo khoản giữ tiền.
+          headers:
+            Idempotent-Replay:
+              $ref: '#/components/headers/IdempotentReplay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Authorization'
+              examples:
+                authorized:
+                  summary: Giữ tiền thành công ngay
+                  value:
+                    authId: auth_5f2c9a1b
+                    merchantRefId: bkg_01J8XJ9PQR
+                    status: AUTHORIZED
+                    amount:
+                      value: 627264
+                      currency: VND
+                      exponent: 0
+                    capturedAmount:
+                      value: 0
+                      currency: VND
+                      exponent: 0
+                    expiresAt: '2026-08-09T09:20:35Z'
+                    createdAt: '2026-08-01T09:20:35Z'
+                pending3ds:
+                  summary: Cần xác thực thêm, kết quả về qua webhook
+                  value:
+                    authId: auth_7a3d1e9c
+                    merchantRefId: bkg_01J8XJ9PQS
+                    status: PENDING
+                    amount:
+                      value: 627264
+                      currency: VND
+                      exponent: 0
+                    capturedAmount:
+                      value: 0
+                      currency: VND
+                      exponent: 0
+                    expiresAt: '2026-08-09T09:21:00Z'
+                    createdAt: '2026-08-01T09:21:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: |
+            Giao dịch bị từ chối — thẻ hết hạn, không đủ hạn mức, bị khóa.
+            EVCharge Hub coi đây là lỗi **không retry được** và chạy bồi hoàn saga.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+              examples:
+                declined:
+                  summary: Không đủ hạn mức
+                  value:
+                    code: INSUFFICIENT_FUNDS
+                    message: The card has insufficient funds.
+                    requestId: psp-req-8812
+                    retryable: false
+        '409':
+          description: |
+            `Idempotency-Key` đã dùng với nội dung request khác.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+        '503':
+          $ref: '#/components/responses/PartnerUnavailable'
+
+  /authorizations/{authId}:
+    parameters:
+      - $ref: '#/components/parameters/AuthId'
+    get:
+      operationId: getAuthorization
+      summary: Tra cứu khoản giữ tiền
+      description: |
+        Dùng cho **reconciliation job** — chủ động hỏi lại trạng thái khi webhook không tới
+        hoặc khi request trước bị timeout mập mờ (không rõ đã tạo hay chưa).
+      tags: [Authorizations]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Thông tin khoản giữ tiền.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Authorization'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+
+  /authorizations/{authId}/capture:
+    parameters:
+      - $ref: '#/components/parameters/AuthId'
+    post:
+      operationId: captureAuthorization
+      summary: Thu tiền từ khoản đã giữ
+      description: |
+        Thu số tiền thực tế sau khi phiên sạc kết thúc. Số tiền capture **không được vượt**
+        số tiền đã authorize (quy tắc **BR-04**); phần dư tự động được nhả.
+
+        Có thể capture nhiều lần (partial capture) miễn tổng không vượt khoản giữ.
+      tags: [Captures]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureRequest'
+            examples:
+              default:
+                summary: Thu theo 78,350 kWh thực tế
+                value:
+                  amount:
+                    value: 465399
+                    currency: VND
+                    exponent: 0
+                  merchantRefId: bkg_01J8XJ9PQR
+      responses:
+        '200':
+          description: Đã thu tiền.
+          headers:
+            Idempotent-Replay:
+              $ref: '#/components/headers/IdempotentReplay'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Capture'
+              examples:
+                captured:
+                  summary: Thu thành công
+                  value:
+                    captureId: cap_9d1e4c7a
+                    authId: auth_5f2c9a1b
+                    merchantRefId: bkg_01J8XJ9PQR
+                    status: CAPTURED
+                    amount:
+                      value: 465399
+                      currency: VND
+                      exponent: 0
+                    capturedAt: '2026-08-02T02:00:11Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Khoản giữ đã bị void hoặc đã hết hạn.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+        '422':
+          description: |
+            Số tiền capture vượt khoản đã giữ (`CAPTURE_EXCEEDS_AUTHORIZATION`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+        '503':
+          $ref: '#/components/responses/PartnerUnavailable'
+
+  /authorizations/{authId}/void:
+    parameters:
+      - $ref: '#/components/parameters/AuthId'
+    post:
+      operationId: voidAuthorization
+      summary: Nhả khoản tiền đã giữ
+      description: |
+        Bước **bồi hoàn saga** khi booking bị hủy hoặc trụ sạc hỏng.
+
+        Thao tác này **idempotent theo bản chất**: void một khoản đã void sẽ trả `200` với
+        trạng thái hiện tại, không báo lỗi. Nhờ vậy EVCharge Hub có thể retry tới 5 lần
+        mà không sợ tác dụng phụ.
+      tags: [Authorizations]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoidRequest'
+            examples:
+              default:
+                summary: Hủy do trạm hỏng
+                value:
+                  reason: STATION_FAULT
+      responses:
+        '200':
+          description: Đã nhả tiền (hoặc đã ở trạng thái void từ trước).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Authorization'
+              examples:
+                voided:
+                  summary: Đã nhả
+                  value:
+                    authId: auth_5f2c9a1b
+                    merchantRefId: bkg_01J8XJ9PQR
+                    status: VOIDED
+                    amount:
+                      value: 627264
+                      currency: VND
+                      exponent: 0
+                    capturedAmount:
+                      value: 0
+                      currency: VND
+                      exponent: 0
+                    expiresAt: '2026-08-09T09:20:35Z'
+                    createdAt: '2026-08-01T09:20:35Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Không thể void vì khoản giữ đã được capture toàn bộ.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+        '503':
+          $ref: '#/components/responses/PartnerUnavailable'
+
+  /captures/{captureId}/refunds:
+    parameters:
+      - $ref: '#/components/parameters/CaptureId'
+    post:
+      operationId: createPartnerRefund
+      summary: Hoàn tiền sau khi đã thu
+      description: |
+        Hoàn một phần hoặc toàn bộ khoản đã capture. Tổng các lần hoàn không vượt số đã thu.
+        Kết quả cuối trả về qua webhook `refund.completed`.
+      tags: [Captures]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerRefundRequest'
+            examples:
+              partial:
+                summary: Hoàn một phần
+                value:
+                  amount:
+                    value: 50000
+                    currency: VND
+                    exponent: 0
+                  reason: STATION_FAULT
+      responses:
+        '202':
+          description: Đã tiếp nhận yêu cầu hoàn tiền.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerRefund'
+              examples:
+                pending:
+                  summary: Đang xử lý
+                  value:
+                    refundId: prf_2b8e5f10
+                    captureId: cap_9d1e4c7a
+                    status: PENDING
+                    amount:
+                      value: 50000
+                      currency: VND
+                      exponent: 0
+                    createdAt: '2026-08-02T05:00:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Tổng hoàn vượt số tiền đã thu (`REFUND_EXCEEDS_CAPTURE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+        '503':
+          $ref: '#/components/responses/PartnerUnavailable'
+
+  /settlements:
+    get:
+      operationId: listSettlements
+      summary: Bảng đối soát theo ngày
+      description: |
+        Trả về toàn bộ giao dịch đã hoàn tất trong một ngày, phục vụ **batch reconciliation**
+        chạy vào giờ thấp điểm. Đây là nguồn dữ liệu để phát hiện giao dịch lệch giữa hai hệ thống.
+      tags: [Reconciliation]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: settlementDate
+          in: query
+          description: Ngày đối soát (UTC, `YYYY-MM-DD`).
+          required: true
+          schema:
+            type: string
+            format: date
+          example: '2026-08-01'
+        - name: page
+          in: query
+          description: Số trang, bắt đầu từ 1.
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: size
+          in: query
+          description: Số bản ghi mỗi trang.
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: Danh sách giao dịch đối soát.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementPage'
+              examples:
+                oneRow:
+                  summary: Một giao dịch trong ngày
+                  value:
+                    settlementDate: '2026-08-01'
+                    items:
+                      - captureId: cap_9d1e4c7a
+                        merchantRefId: bkg_01J8XJ9PQR
+                        grossAmount:
+                          value: 465399
+                          currency: VND
+                          exponent: 0
+                        feeAmount:
+                          value: 9308
+                          currency: VND
+                          exponent: 0
+                        netAmount:
+                          value: 456091
+                          currency: VND
+                          exponent: 0
+                        settledAt: '2026-08-02T02:00:11Z'
+                    page: 1
+                    size: 100
+                    totalItems: 1
+                    totalPages: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/PartnerInternalError'
+
+components:
+
+  securitySchemes:
+    oauth2ClientCredentials:
+      type: oauth2
+      description: OAuth2 client credentials do đối tác cấp. Credential lưu trong Vault, không nằm trong repo.
+      flows:
+        clientCredentials:
+          tokenUrl: https://psp.partner.example/oauth2/token
+          scopes:
+            payments.write: Tạo và thao tác giao dịch thanh toán
+            payments.read: Tra cứu giao dịch và đối soát
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        UUID v4 do EVCharge Hub sinh, giữ nguyên qua mọi lần retry. Đối tác cam kết lưu
+        tối thiểu 24 giờ.
+      schema:
+        type: string
+        format: uuid
+      example: b7c2f1a0-5d3e-4a91-8f2c-1e0d9b8a7c6d
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Mã tương quan, được ghi vào log hai bên để đối chiếu khi điều tra sự cố.
+      schema:
+        type: string
+        format: uuid
+    AuthId:
+      name: authId
+      in: path
+      required: true
+      description: Mã khoản giữ tiền do đối tác cấp.
+      schema:
+        type: string
+        maxLength: 64
+      example: auth_5f2c9a1b
+    CaptureId:
+      name: captureId
+      in: path
+      required: true
+      description: Mã lượt thu tiền do đối tác cấp.
+      schema:
+        type: string
+        maxLength: 64
+      example: cap_9d1e4c7a
+
+  headers:
+    IdempotentReplay:
+      description: Có giá trị `true` khi phản hồi này được phát lại từ một `Idempotency-Key` đã dùng.
+      schema:
+        type: boolean
+    RetryAfter:
+      description: Số giây nên chờ trước khi thử lại.
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request sai định dạng.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    Unauthorized:
+      description: Token thiếu, hết hạn hoặc sai scope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    NotFound:
+      description: Không tìm thấy tài nguyên.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    UnprocessableEntity:
+      description: Dữ liệu hợp lệ về cú pháp nhưng vi phạm quy tắc nghiệp vụ của đối tác.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    TooManyRequests:
+      description: Vượt hạn mức phía đối tác.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    PartnerInternalError:
+      description: Lỗi nội bộ phía đối tác. EVCharge Hub coi là **retry được**.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+    PartnerUnavailable:
+      description: Đối tác đang bảo trì hoặc quá tải. Kích hoạt circuit breaker phía EVCharge Hub.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PartnerError'
+
+  schemas:
+    PartnerMoney:
+      type: object
+      description: |
+        Số tiền theo quy ước của đối tác. Trường `exponent` là **điểm khác biệt quan trọng**
+        so với mô hình nội bộ: với `VND`, `exponent` luôn bằng `0` và `value` là số nguyên đồng.
+        Nhầm lẫn ở đây gây sai lệch 100 lần.
+      required: [value, currency, exponent]
+      properties:
+        value:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Giá trị theo đơn vị nhỏ nhất.
+          example: 627264
+        currency:
+          type: string
+          enum: [VND]
+          example: VND
+        exponent:
+          type: integer
+          description: Số chữ số thập phân của loại tiền. VND = 0.
+          enum: [0]
+          example: 0
+      additionalProperties: false
+
+    PaymentInstrument:
+      type: object
+      description: Phương tiện thanh toán. Chỉ nhận token — không bao giờ nhận số thẻ trần.
+      required: [token]
+      properties:
+        token:
+          type: string
+          maxLength: 200
+          description: Token do đối tác cấp khi khách hàng lưu thẻ.
+          example: tok_visa_4242_demo
+      additionalProperties: false
+
+    CreateAuthorizationRequest:
+      type: object
+      description: Yêu cầu giữ tiền.
+      required: [merchantRefId, amount, instrument]
+      properties:
+        merchantRefId:
+          type: string
+          maxLength: 64
+          description: |
+            Mã tham chiếu phía EVCharge Hub — dùng `bookingId`. Quan hệ 1-1, là khóa đối soát.
+          example: bkg_01J8XJ9PQR
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        instrument:
+          $ref: '#/components/schemas/PaymentInstrument'
+        description:
+          type: string
+          maxLength: 255
+          description: Diễn giải hiển thị trên sao kê của khách. Chỉ dùng ký tự ASCII.
+          example: Dat lich sac EVCharge Cau Giay
+        callbackUrl:
+          type: string
+          format: uri
+          description: URL nhận webhook kết quả bất đồng bộ.
+          example: https://api.evcharge.example/v1/webhooks/partners/psp
+      additionalProperties: false
+
+    Authorization:
+      type: object
+      description: Khoản tiền đang được giữ trên phương tiện thanh toán của khách.
+      required: [authId, merchantRefId, status, amount, createdAt]
+      properties:
+        authId:
+          type: string
+          maxLength: 64
+          example: auth_5f2c9a1b
+        merchantRefId:
+          type: string
+          maxLength: 64
+          example: bkg_01J8XJ9PQR
+        status:
+          type: string
+          enum: [PENDING, AUTHORIZED, CAPTURED, PARTIALLY_CAPTURED, VOIDED, EXPIRED, DECLINED]
+          example: AUTHORIZED
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        capturedAmount:
+          $ref: '#/components/schemas/PartnerMoney'
+        expiresAt:
+          type: string
+          format: date-time
+          description: Thời điểm khoản giữ tự hết hạn nếu không capture.
+          example: '2026-08-09T09:20:35Z'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-08-01T09:20:35Z'
+      additionalProperties: false
+
+    CaptureRequest:
+      type: object
+      description: Yêu cầu thu tiền từ khoản đã giữ.
+      required: [amount]
+      properties:
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        merchantRefId:
+          type: string
+          maxLength: 64
+          example: bkg_01J8XJ9PQR
+      additionalProperties: false
+
+    Capture:
+      type: object
+      description: Một lượt thu tiền đã thực hiện.
+      required: [captureId, authId, status, amount, capturedAt]
+      properties:
+        captureId:
+          type: string
+          maxLength: 64
+          example: cap_9d1e4c7a
+        authId:
+          type: string
+          maxLength: 64
+          example: auth_5f2c9a1b
+        merchantRefId:
+          type: string
+          maxLength: 64
+          example: bkg_01J8XJ9PQR
+        status:
+          type: string
+          enum: [CAPTURED, FAILED]
+          example: CAPTURED
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        capturedAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:11Z'
+      additionalProperties: false
+
+    VoidRequest:
+      type: object
+      description: Thông tin kèm theo khi nhả khoản giữ tiền.
+      properties:
+        reason:
+          type: string
+          enum: [BOOKING_CANCELLED, STATION_FAULT, SAGA_COMPENSATION, EXPIRED]
+          example: STATION_FAULT
+      additionalProperties: false
+
+    PartnerRefundRequest:
+      type: object
+      description: Yêu cầu hoàn tiền.
+      required: [amount, reason]
+      properties:
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        reason:
+          type: string
+          enum: [STATION_FAULT, SESSION_INTERRUPTED, DUPLICATE_CHARGE, CUSTOMER_COMPLAINT]
+          example: STATION_FAULT
+      additionalProperties: false
+
+    PartnerRefund:
+      type: object
+      description: Một lượt hoàn tiền.
+      required: [refundId, captureId, status, amount, createdAt]
+      properties:
+        refundId:
+          type: string
+          maxLength: 64
+          example: prf_2b8e5f10
+        captureId:
+          type: string
+          maxLength: 64
+          example: cap_9d1e4c7a
+        status:
+          type: string
+          enum: [PENDING, COMPLETED, FAILED]
+          example: PENDING
+        amount:
+          $ref: '#/components/schemas/PartnerMoney'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T05:00:00Z'
+      additionalProperties: false
+
+    SettlementItem:
+      type: object
+      description: Một dòng đối soát — số tiền gộp, phí đối tác và số thực nhận.
+      required: [captureId, merchantRefId, grossAmount, feeAmount, netAmount, settledAt]
+      properties:
+        captureId:
+          type: string
+          example: cap_9d1e4c7a
+        merchantRefId:
+          type: string
+          example: bkg_01J8XJ9PQR
+        grossAmount:
+          $ref: '#/components/schemas/PartnerMoney'
+        feeAmount:
+          $ref: '#/components/schemas/PartnerMoney'
+        netAmount:
+          $ref: '#/components/schemas/PartnerMoney'
+        settledAt:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:11Z'
+      additionalProperties: false
+
+    SettlementPage:
+      type: object
+      description: |
+        Một trang kết quả đối soát. Đối tác dùng **offset pagination** (`page`/`size`) — khác
+        với cursor pagination của EVCharge Hub. Khác biệt này được adapter che đi.
+      required: [settlementDate, items, page, size, totalItems, totalPages]
+      properties:
+        settlementDate:
+          type: string
+          format: date
+          example: '2026-08-01'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SettlementItem'
+        page:
+          type: integer
+          example: 1
+        size:
+          type: integer
+          example: 100
+        totalItems:
+          type: integer
+          example: 1
+        totalPages:
+          type: integer
+          example: 1
+      additionalProperties: false
+
+    PartnerError:
+      type: object
+      description: |
+        Mô hình lỗi của đối tác — **khác** mô hình lỗi nội bộ của EVCharge Hub.
+        `payment-adapter` chịu trách nhiệm ánh xạ sang mã `EVC-PAY-*`.
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Mã lỗi phía đối tác.
+          example: INSUFFICIENT_FUNDS
+        message:
+          type: string
+          example: The card has insufficient funds.
+        requestId:
+          type: string
+          description: Mã request phía đối tác, dùng khi mở ticket hỗ trợ.
+          example: psp-req-8812
+        retryable:
+          type: boolean
+          description: |
+            Đối tác gợi ý lỗi này có nên retry không. Adapter dùng cờ này kết hợp với
+            chính sách nội bộ để quyết định.
+          example: false
+      additionalProperties: false

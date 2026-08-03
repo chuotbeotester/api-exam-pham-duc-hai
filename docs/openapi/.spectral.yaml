@@ -1,0 +1,59 @@
+# Ruleset Spectral cho EVCharge Hub
+# Chạy: npx @stoplight/spectral-cli lint openapi/*.yaml
+# Giải thích từng luật: xem docs/04-api-contract.md §6.2
+
+extends: [[spectral:oas, all]]
+
+rules:
+  # Cho phép mô tả dài bằng tiếng Việt, không giới hạn độ dài dòng
+  oas3-unused-component: warn
+
+  evc-operation-id-required:
+    description: Mọi operation phải có operationId để sinh SDK và viết test.
+    given: $.paths[*][get,put,post,delete,patch]
+    severity: error
+    then:
+      field: operationId
+      function: truthy
+
+  evc-error-code-pattern:
+    description: Mã lỗi phải theo cấu trúc EVC-{MIỀN}-{HTTP}-{LÝ_DO}.
+    given: $.components.schemas.Error.properties.code
+    severity: error
+    then:
+      field: pattern
+      function: truthy
+
+  evc-no-trailing-slash:
+    description: Path không được kết thúc bằng dấu gạch chéo.
+    given: $.paths[*]~
+    severity: error
+    then:
+      function: pattern
+      functionOptions:
+        notMatch: '.+/$'
+
+  evc-snake-case-forbidden:
+    description: Tên trường dùng camelCase, không dùng snake_case.
+    given: $.components.schemas[*].properties[*]~
+    severity: error
+    then:
+      function: pattern
+      functionOptions:
+        notMatch: '_'
+
+  evc-schema-description-required:
+    description: Mọi schema phải có description để tài liệu sinh ra đọc được.
+    given: $.components.schemas[*]
+    severity: warn
+    then:
+      field: description
+      function: truthy
+
+  evc-example-required-on-request:
+    description: Request body nên có ví dụ để mock service trả dữ liệu có nghĩa.
+    given: $.paths[*][post,put,patch].requestBody.content[*]
+    severity: warn
+    then:
+      field: examples
+      function: truthy

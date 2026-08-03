@@ -1,0 +1,558 @@
+openapi: 3.0.3
+
+info:
+  title: Partner API — EVNAPI / EVNConnect Grid Capacity (giả lập)
+  version: 1.0.0
+  description: |
+    Contract **phía đối tác lưới điện**, mô phỏng dịch vụ kiểm tra và giữ công suất trên
+    nền tảng EVNAPI/EVNConnect. Dùng để đặc tả kỳ vọng tích hợp và chạy mock service.
+
+    ## Vì sao tích hợp này là đồng bộ
+
+    Trạm sạc DC 60–150 kW là tải lớn. Trước khi cam kết một khung giờ cho tài xế, EVCharge Hub
+    **phải** biết chắc lưới điện có đủ công suất — nếu không sẽ dẫn tới quá tải tuyến hoặc trạm
+    biến áp. Vì vậy đây là bước **chặn quyết định**, gọi đồng bộ với timeout 3 giây; hết thời
+    gian chờ thì booking bị từ chối chứ không được "cho qua".
+
+    ## Vòng đời reservation
+
+    1. `POST /capacity-checks` — hỏi trước, không giữ chỗ (dùng để hiển thị khung giờ trống).
+    2. `POST /capacity-reservations` — giữ công suất thật, trả `reservationId`.
+    3. `DELETE /capacity-reservations/{id}` — trả công suất (bước bồi hoàn saga).
+
+    Reservation tự hết hạn sau khung giờ đã đăng ký cộng 15 phút đệm hai đầu (**BR-07**).
+
+    > ⚠️ Đây là contract **giả lập cho môi trường lab**, không phải đặc tả EVNAPI thật và
+    > không dùng credential production của EVN.
+  contact:
+    name: EVCharge Hub — Nhóm Integration
+    email: integration@evcharge.example
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: https://evnapi.partner.example/grid/v1
+    description: Đối tác (giả lập)
+  - url: http://localhost:4011
+    description: Mock cục bộ (Prism)
+
+tags:
+  - name: CapacityChecks
+    description: Hỏi khả năng cấp công suất mà không giữ chỗ.
+  - name: CapacityReservations
+    description: Giữ và trả công suất theo khung giờ.
+
+security:
+  - oauth2ClientCredentials: []
+
+paths:
+  /capacity-checks:
+    post:
+      operationId: checkGridCapacity
+      summary: Kiểm tra khả năng cấp công suất
+      description: |
+        Hỏi lưới điện xem một điểm đấu nối có thể cấp mức công suất yêu cầu trong khung giờ
+        chỉ định hay không. **Không giữ chỗ** — kết quả chỉ mang tính tham khảo và có thể
+        thay đổi khi tạo reservation thật.
+
+        Dùng cho màn hình hiển thị khung giờ trống. Kết quả được cache 30 giây phía EVCharge Hub.
+      tags: [CapacityChecks]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CapacityCheckRequest'
+            examples:
+              default:
+                summary: Hỏi 120 kW trong 1 giờ
+                value:
+                  loadPointCode: LP-HN-CG-0015-01
+                  requestorCode: CPO-EVCHARGE-01
+                  fromTs: '2026-08-02T01:00:00Z'
+                  toTs: '2026-08-02T02:00:00Z'
+                  requestedKw: '120.00'
+      responses:
+        '200':
+          description: Kết quả kiểm tra.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapacityCheckResult'
+              examples:
+                available:
+                  summary: Đủ công suất
+                  value:
+                    available: true
+                    grantedKw: '120.00'
+                    loadPointCode: LP-HN-CG-0015-01
+                    alternatives: []
+                unavailable:
+                  summary: Không đủ, kèm khung giờ thay thế
+                  value:
+                    available: false
+                    grantedKw: '45.00'
+                    loadPointCode: LP-HN-CG-0015-01
+                    reasonCode: PEAK_LOAD_LIMIT
+                    alternatives:
+                      - fromTs: '2026-08-02T03:00:00Z'
+                        toTs: '2026-08-02T04:00:00Z'
+                        availableKw: '120.00'
+                      - fromTs: '2026-08-02T05:00:00Z'
+                        toTs: '2026-08-02T06:00:00Z'
+                        availableKw: '120.00'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/GridInternalError'
+        '503':
+          $ref: '#/components/responses/GridUnavailable'
+
+  /capacity-reservations:
+    post:
+      operationId: createCapacityReservation
+      summary: Giữ công suất cho khung giờ
+      description: |
+        Giữ thật một lượng công suất tại điểm đấu nối trong khung giờ chỉ định. Đây là
+        **bước 1 của saga đặt lịch**; `reservationId` trả về được EVCharge Hub lưu lại để
+        có thể bồi hoàn nếu bước thanh toán sau đó thất bại.
+
+        Có `Idempotency-Key` để EVCharge Hub retry an toàn khi gặp lỗi mạng.
+      tags: [CapacityReservations]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CapacityReservationRequest'
+            examples:
+              default:
+                summary: Giữ 120 kW từ 01:00 tới 02:00 UTC
+                value:
+                  loadPointCode: LP-HN-CG-0015-01
+                  requestorCode: CPO-EVCHARGE-01
+                  externalRef: bkg_01J8XJ9PQR
+                  fromTs: '2026-08-02T01:00:00Z'
+                  toTs: '2026-08-02T02:00:00Z'
+                  requestedKw: '120.00'
+      responses:
+        '201':
+          description: Đã giữ công suất.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapacityReservation'
+              examples:
+                created:
+                  summary: Giữ thành công
+                  value:
+                    reservationId: grr_88213904
+                    loadPointCode: LP-HN-CG-0015-01
+                    externalRef: bkg_01J8XJ9PQR
+                    status: ACTIVE
+                    grantedKw: '120.00'
+                    fromTs: '2026-08-02T01:00:00Z'
+                    toTs: '2026-08-02T02:00:00Z'
+                    expiresAt: '2026-08-02T02:15:00Z'
+                    createdAt: '2026-08-01T09:20:33Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Không đủ công suất khả dụng cho khung giờ này. EVCharge Hub ánh xạ lỗi này thành
+            `EVC-GRID-409-CAPACITY_UNAVAILABLE` và trả gợi ý khung giờ khác cho tài xế.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GridError'
+              examples:
+                noCapacity:
+                  summary: Giờ cao điểm, hết công suất
+                  value:
+                    errorCode: CAPACITY_NOT_AVAILABLE
+                    errorMessage: Requested capacity exceeds available headroom at this load point.
+                    traceRef: evn-2026080109203301
+                    retryable: false
+                    alternatives:
+                      - fromTs: '2026-08-02T03:00:00Z'
+                        toTs: '2026-08-02T04:00:00Z'
+                        availableKw: '120.00'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/GridInternalError'
+        '503':
+          $ref: '#/components/responses/GridUnavailable'
+        '504':
+          description: |
+            Hệ thống lưới không phản hồi kịp. EVCharge Hub coi kết quả là **mập mờ** — có thể
+            reservation đã được tạo. Job đối soát sẽ tra lại theo `externalRef` để dọn dẹp.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GridError'
+
+  /capacity-reservations/{reservationId}:
+    parameters:
+      - $ref: '#/components/parameters/ReservationId'
+    get:
+      operationId: getCapacityReservation
+      summary: Tra cứu reservation
+      description: |
+        Dùng cho reconciliation job — tra lại trạng thái khi lần gọi tạo bị timeout mập mờ,
+        tránh để lại reservation mồ côi chiếm công suất của lưới.
+      tags: [CapacityReservations]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Thông tin reservation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapacityReservation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/GridInternalError'
+    delete:
+      operationId: releaseCapacityReservation
+      summary: Trả công suất về lưới
+      description: |
+        Bước **bồi hoàn saga**: nhả lượng công suất đã giữ khi booking bị hủy, bị từ chối
+        thanh toán, hoặc khi trụ sạc gặp sự cố.
+
+        Thao tác **idempotent**: xóa một reservation đã xóa vẫn trả `204`. Nhờ vậy EVCharge Hub
+        retry được tới 5 lần mà không sợ tác dụng phụ — bước bồi hoàn bắt buộc phải chạy bằng được.
+      tags: [CapacityReservations]
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: reason
+          in: query
+          description: Lý do trả công suất, đối tác ghi vào nhật ký vận hành.
+          required: false
+          schema:
+            type: string
+            enum: [BOOKING_CANCELLED, PAYMENT_FAILED, STATION_FAULT, NO_SHOW, SAGA_COMPENSATION]
+          example: PAYMENT_FAILED
+      responses:
+        '204':
+          description: Đã trả công suất (hoặc reservation vốn đã không còn).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Không thể trả vì khung giờ đã bắt đầu và đang có tải thực.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GridError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/GridInternalError'
+        '503':
+          $ref: '#/components/responses/GridUnavailable'
+
+components:
+
+  securitySchemes:
+    oauth2ClientCredentials:
+      type: oauth2
+      description: OAuth2 client credentials do nền tảng EVNAPI cấp cho từng CPO.
+      flows:
+        clientCredentials:
+          tokenUrl: https://evnapi.partner.example/oauth2/token
+          scopes:
+            grid.read: Tra cứu công suất khả dụng
+            grid.reserve: Giữ và trả công suất
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID v4, giữ nguyên qua các lần retry của cùng một ý định đặt chỗ.
+      schema:
+        type: string
+        format: uuid
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Mã tương quan để đối chiếu log hai bên.
+      schema:
+        type: string
+        format: uuid
+    ReservationId:
+      name: reservationId
+      in: path
+      required: true
+      description: Mã giữ công suất do EVNAPI cấp.
+      schema:
+        type: string
+        maxLength: 64
+      example: grr_88213904
+
+  headers:
+    RetryAfter:
+      description: Số giây nên chờ trước khi thử lại.
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: Request sai định dạng.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    Unauthorized:
+      description: Token thiếu, hết hạn hoặc sai scope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    NotFound:
+      description: Không tìm thấy điểm đấu nối hoặc reservation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    UnprocessableEntity:
+      description: Vi phạm quy tắc nghiệp vụ của lưới — ví dụ khung giờ quá xa hoặc quá ngắn.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    TooManyRequests:
+      description: Vượt hạn mức phía đối tác.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    GridInternalError:
+      description: Lỗi nội bộ phía đối tác. Được coi là **retry được**.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+    GridUnavailable:
+      description: |
+        Hệ thống lưới đang bảo trì hoặc quá tải. Kích hoạt circuit breaker; EVCharge Hub
+        trả `503` cho tài xế thay vì tự ý xác nhận booking.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GridError'
+
+  schemas:
+    KwValue:
+      type: string
+      description: |
+        Công suất tính bằng kW, biểu diễn dạng **chuỗi thập phân 2 chữ số**. Đối tác dùng
+        chuỗi thay vì số để tránh sai số dấu phẩy động — adapter chịu trách nhiệm chuyển đổi.
+      pattern: '^[0-9]{1,5}\.[0-9]{2}$'
+      example: '120.00'
+
+    AlternativeSlot:
+      type: object
+      description: Khung giờ thay thế do lưới gợi ý khi không đáp ứng được yêu cầu ban đầu.
+      required: [fromTs, toTs, availableKw]
+      properties:
+        fromTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T03:00:00Z'
+        toTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T04:00:00Z'
+        availableKw:
+          $ref: '#/components/schemas/KwValue'
+      additionalProperties: false
+
+    CapacityCheckRequest:
+      type: object
+      description: Yêu cầu kiểm tra công suất (không giữ chỗ).
+      required: [loadPointCode, requestorCode, fromTs, toTs, requestedKw]
+      properties:
+        loadPointCode:
+          type: string
+          description: |
+            Mã điểm đấu nối phía EVN. EVCharge Hub tra từ bảng ánh xạ `connector_grid_mapping`
+            — mô hình nội bộ dùng `connectorId`, không dùng mã này trực tiếp.
+          pattern: '^LP-[A-Z]{2}-[A-Z]{2}-[0-9]{4}-[0-9]{2}$'
+          example: LP-HN-CG-0015-01
+        requestorCode:
+          type: string
+          description: Mã đơn vị yêu cầu, do EVN cấp cho CPO. Lấy từ cấu hình, không phải dữ liệu nghiệp vụ.
+          example: CPO-EVCHARGE-01
+        fromTs:
+          type: string
+          format: date-time
+          description: Bắt đầu khung giờ, **bắt buộc UTC**. Nội bộ dùng giờ Asia/Ho_Chi_Minh nên adapter phải quy đổi.
+          example: '2026-08-02T01:00:00Z'
+        toTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:00Z'
+        requestedKw:
+          $ref: '#/components/schemas/KwValue'
+      additionalProperties: false
+
+    CapacityCheckResult:
+      type: object
+      description: Kết quả kiểm tra công suất.
+      required: [available, grantedKw, loadPointCode]
+      properties:
+        available:
+          type: boolean
+          description: Lưới có đáp ứng đủ mức công suất yêu cầu hay không.
+          example: true
+        grantedKw:
+          $ref: '#/components/schemas/KwValue'
+        loadPointCode:
+          type: string
+          example: LP-HN-CG-0015-01
+        reasonCode:
+          type: string
+          description: Lý do không đáp ứng được, khi `available` là `false`.
+          enum: [PEAK_LOAD_LIMIT, TRANSFORMER_MAINTENANCE, FEEDER_CONSTRAINT, LOAD_SHEDDING]
+          example: PEAK_LOAD_LIMIT
+        alternatives:
+          type: array
+          description: Các khung giờ thay thế lưới có thể đáp ứng. Mảng rỗng nếu không có gợi ý.
+          items:
+            $ref: '#/components/schemas/AlternativeSlot'
+      additionalProperties: false
+
+    CapacityReservationRequest:
+      type: object
+      description: Yêu cầu giữ công suất thật.
+      required: [loadPointCode, requestorCode, externalRef, fromTs, toTs, requestedKw]
+      properties:
+        loadPointCode:
+          type: string
+          pattern: '^LP-[A-Z]{2}-[A-Z]{2}-[0-9]{4}-[0-9]{2}$'
+          example: LP-HN-CG-0015-01
+        requestorCode:
+          type: string
+          example: CPO-EVCHARGE-01
+        externalRef:
+          type: string
+          maxLength: 64
+          description: |
+            Tham chiếu phía EVCharge Hub — dùng `bookingId`. Cho phép tra ngược khi cần dọn
+            reservation mồ côi sau timeout mập mờ.
+          example: bkg_01J8XJ9PQR
+        fromTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T01:00:00Z'
+        toTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:00Z'
+        requestedKw:
+          $ref: '#/components/schemas/KwValue'
+      additionalProperties: false
+
+    CapacityReservation:
+      type: object
+      description: Một lượt giữ công suất đang có hiệu lực.
+      required: [reservationId, loadPointCode, status, grantedKw, fromTs, toTs, createdAt]
+      properties:
+        reservationId:
+          type: string
+          maxLength: 64
+          example: grr_88213904
+        loadPointCode:
+          type: string
+          example: LP-HN-CG-0015-01
+        externalRef:
+          type: string
+          maxLength: 64
+          example: bkg_01J8XJ9PQR
+        status:
+          type: string
+          enum: [ACTIVE, RELEASED, EXPIRED, CONSUMED]
+          example: ACTIVE
+        grantedKw:
+          $ref: '#/components/schemas/KwValue'
+        fromTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T01:00:00Z'
+        toTs:
+          type: string
+          format: date-time
+          example: '2026-08-02T02:00:00Z'
+        expiresAt:
+          type: string
+          format: date-time
+          description: Thời điểm reservation tự hết hiệu lực (hết khung giờ + 15 phút đệm).
+          example: '2026-08-02T02:15:00Z'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-08-01T09:20:33Z'
+      additionalProperties: false
+
+    GridError:
+      type: object
+      description: |
+        Mô hình lỗi của EVNAPI. Khác mô hình nội bộ (`errorCode`/`errorMessage` thay vì
+        `code`/`message`) — `grid-adapter` ánh xạ sang mã `EVC-GRID-*`.
+      required: [errorCode, errorMessage]
+      properties:
+        errorCode:
+          type: string
+          example: CAPACITY_NOT_AVAILABLE
+        errorMessage:
+          type: string
+          example: Requested capacity exceeds available headroom at this load point.
+        traceRef:
+          type: string
+          description: Mã tra cứu phía EVN khi mở ticket hỗ trợ.
+          example: evn-2026080109203301
+        retryable:
+          type: boolean
+          description: Đối tác gợi ý lỗi này có nên retry không.
+          example: false
+        alternatives:
+          type: array
+          description: Khung giờ thay thế, chỉ có ở lỗi `CAPACITY_NOT_AVAILABLE`.
+          items:
+            $ref: '#/components/schemas/AlternativeSlot'
+      additionalProperties: false
